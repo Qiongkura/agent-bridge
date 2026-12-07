@@ -89,16 +89,54 @@ export async function resolveConversation(backend, config, { conversationId, rol
   } catch {
     known = new Set();
   }
-  const alive = id => known.size === 0 || known.has(String(id));
+
+  /**
+   * Is this mapped conversation still usable?
+   *
+   * The list alone cannot answer this. Antigravity's `GetAllCascadeTrajectories`
+   * does not index every thread the server will still serve: in one live install
+   * 11 of 15 mapped conversations were absent from the list while
+   * `GetCascadeTrajectory` returned 200 for each of them.
+   *
+   * Treating "absent" as "dead" made every turn decide its own mapping was stale,
+   * start a new conversation and overwrite it — a fresh thread per review, each
+   * one re-reading the project. A false negative here is expensive and silent, so
+   * absence is never proof: probe the conversation itself and let the backend say
+   * `not_found`. That is the only unambiguous answer, and it is what `read()`
+   * already does on the next line of every exchange.
+   *
+   * A list hit is still believed without a probe, to keep the common case to one
+   * round trip.
+   */
+  const alive = async (id) => {
+    if (known.has(String(id))) return true;
+    if (known.size === 0) return true;      // cannot enumerate: trust the mapping
+    try {
+      await backend.read({ conversationId: id });
+      return true;
+    } catch (err) {
+      // Only a definite "gone" justifies discarding a mapping. A timeout, a
+      // dropped connection or an agent restarting must not cost the user their
+      // thread and a full re-scan.
+      return !/not_found|not found|trajectory not found|404/i.test(String(err?.message || ''));
+    }
+  };
 
   const backendId = backend.id;
   const normWs = workspace ? normalizePath(workspace) : null;
 
+  // Which mapping was discarded, if any — the caller persists the repair so the
+  // same dead id is not tried again on the next call.
+  let replaced = null;
+
   // 2a. This ZCode session's own mapping.
   if (sessionKey) {
     const mapped = state?.sessionConversations?.[backendId]?.[sessionKey];
-    if (mapped && alive(mapped)) {
-      return { id: mapped, created: false, reused: true, source: 'session' };
+    if (mapped) {
+      if (await alive(mapped)) {
+        return { id: mapped, created: false, reused: true, source: 'session' };
+      }
+      replaced = mapped;
     }
   }
 
@@ -108,8 +146,11 @@ export async function resolveConversation(backend, config, { conversationId, rol
   // back into a single thread, so it is skipped.
   if (normWs && !sessionKey) {
     const mapped = state?.workspaceConversations?.[backendId]?.[normWs];
-    if (mapped && alive(mapped)) {
-      return { id: mapped, created: false, reused: true, source: 'workspace' };
+    if (mapped) {
+      if (await alive(mapped)) {
+        return { id: mapped, created: false, reused: true, source: 'workspace' };
+      }
+      replaced = mapped;
     }
   }
 
@@ -118,14 +159,17 @@ export async function resolveConversation(backend, config, { conversationId, rol
   // collapse every window into one thread, so it is skipped.
   if (!sessionKey && !normWs) {
     const pinned = conversationFor(config, backendId, role);
-    if (pinned && alive(pinned)) return { id: pinned, created: false, source: 'config' };
+    if (pinned) {
+      if (await alive(pinned)) return { id: pinned, created: false, source: 'config' };
+      replaced = pinned;
+    }
   }
 
   // 4. Nothing matched: make a new one and record it against this session and
   // workspace.
   const created = await backend.start({ workspace, model });
   remember(onStateChange, state, backendId, sessionKey, normWs, created.id);
-  return { id: created.id, created: true };
+  return { id: created.id, created: true, replaced: replaced || undefined };
 }
 
 // Record a mapping without touching config: state is per-install observation,

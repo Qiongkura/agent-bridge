@@ -249,8 +249,8 @@ override with `BRIDGE_DATA_DIR`). Created on first run.
   },
   "workspace": "I:\\projects\\my-app",
   "maxHops": 1,                        // how far a prompt may be forwarded (1 = the peer may not relay)
-  "maxConversationTurns": 20,          // replace a conversation after 20 turns; 0 = off
-  "maxConversationChars": 80000,       // or after 80k characters; 0 = off
+  "maxConversationTurns": 0,           // rotate a conversation after N turns; 0 = off (default)
+  "maxConversationChars": 0,           // or after N characters; 0 = off (default)
   "auto": {
     "onStop": false,                   // review every turn end
     "onError": false,                  // ask for help on tool failure
@@ -469,37 +469,52 @@ If the pinned conversation was garbage-collected by the agent, the bridge **star
 updates that session's mapping in `state.json` — it does not fail forever with `trajectory not found`,
 and it does not hand you someone else's thread.
 
-### A long conversation is replaced with a fresh one
+One trap is worth spelling out: **the agent's conversation list cannot be trusted for this.**
+`GetAllCascadeTrajectories` does not index every thread the server will still serve — measured on a
+live install, 11 of 15 mapped conversations were absent from its 45-entry index while a per-thread
+`GetCascadeTrajectory` returned 200 for every one of them. Treating "absent from the list" as
+"collected" makes every turn decide its own mapping is stale, start a new conversation and overwrite
+it — **a fresh thread per review**, with the peer re-reading the project each time. The bridge
+therefore only replaces a mapping when the backend actually answers `not_found`; timeouts, dropped
+connections and agent restarts keep the existing thread.
+
+### A long conversation can be rotated (off by default)
 
 A conversation accumulates: every turn replays the whole history to the model, so the bill tracks
-how *long the thread is*, not how short the latest prompt was. One real thread reached 68 turns and
-225k characters — every subsequent review paid for everything before it.
+how *long the thread is*, not how short the latest prompt was.
 
-So an automatically chosen conversation is replaced once it passes either limit, and the current
-prompt goes to the new thread:
+Passing either limit replaces the conversation:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `maxConversationTurns` | 20 | rotate once this many turns exist; `0` disables |
-| `maxConversationChars` | 80000 | or once they add up to this many characters; `0` disables |
+| `maxConversationTurns` | `0` (off) | rotate once this many turns exist |
+| `maxConversationChars` | `0` (off) | or once they add up to this many characters |
 
-Both limits are needed because a turn count cannot see "three turns, fifty thousand characters each".
+**Both are off by default, deliberately.** A new thread has never seen the project, so it re-reads it
+before answering. A thread that rotates every 20 turns can easily spend more on re-scans than it saves
+on replay.
+
+The stronger reason: **a rotation caused by a bug looks exactly like one caused by design.** This
+feature was being built when it turned out conversations were being recreated every turn because they
+were missing from the agent's index (above). An on-by-default rotation would have hidden that behind
+"rotating is normal" and made it much harder to find.
+
+Enable it explicitly:
+
+```
+bridge_auto({maxConversationTurns: 30, maxConversationChars: 150000})
+```
+
 After a rotation:
 
 - the session mapping in `state.json` points at the new conversation, and the old one **never
   receives another message**
 - a model bound to the old thread via `bridge_select({conversationId, model})` is **carried over**
-- the log records `conversation rotated: xxxxxxxx -> yyyyyyyy` with the reason (`turns 20>=20` or
-  `chars …`)
+- the log records `conversation rotated: xxxxxxxx -> yyyyyyyy` with the reason
 - the result carries `conversationRotated: true` / `previousConversationId`
 
-**A conversation you named explicitly, or pinned in config, is never rotated.** That was a deliberate
-choice; switching it mid-thread would answer a different question than the one being asked.
-
-The cost is context: the new thread has never seen the earlier turns. That is acceptable here because
-each turn already sends the conclusion being reviewed plus the tool trail — the bridge never relied on
-the history to remember the work. What is genuinely lost is the reviewer's own earlier opinions, so a
-thread that needs to argue across many turns should be pinned rather than left to rotate.
+**A conversation you named explicitly, or pinned in config, is never rotated.** A thread that needs to
+argue across many turns should be pinned rather than left to rotate.
 
 ## Keeping automation affordable
 
@@ -602,7 +617,7 @@ Config: `$ZCODE_PLUGIN_DATA/config.json`
 ## Self-test
 
 ```bash
-npm test                                        # 122 unit/protocol tests, no agent required
+npm test                                        # 126 unit/protocol tests, no agent required
 ```
 
 ```bash

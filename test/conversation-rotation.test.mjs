@@ -70,10 +70,14 @@ function config(raw) {
   return normalize({ backends: { ag: { type: 'antigravity' } }, ...raw });
 }
 
-test('the limits have defaults and accept overrides', () => {
+test('rotation is off by default and accepts overrides', () => {
+  // Off by default on purpose. A new thread has to re-read the project, which can
+  // cost more than the replay it avoids; and a rotation caused by a bug is
+  // indistinguishable from one caused by design, so an on-by-default rotation
+  // would mask a resolver that recreates conversations every turn.
   const defaults = config({});
-  assert.equal(defaults.maxConversationTurns, 20);
-  assert.equal(defaults.maxConversationChars, 80000);
+  assert.equal(defaults.maxConversationTurns, 0);
+  assert.equal(defaults.maxConversationChars, 0);
 
   const custom = config({ maxConversationTurns: 5, maxConversationChars: 1000 });
   assert.equal(custom.maxConversationTurns, 5);
@@ -90,8 +94,8 @@ test('an explicit zero survives normalisation', () => {
 
 test('a malformed limit falls back instead of poisoning the check', () => {
   const c = config({ maxConversationTurns: 'abc', maxConversationChars: -5 });
-  assert.equal(c.maxConversationTurns, 20);
-  assert.equal(c.maxConversationChars, 80000);
+  assert.equal(c.maxConversationTurns, 0);
+  assert.equal(c.maxConversationChars, 0);
 });
 
 // -------------------------------------------------------- binding handover

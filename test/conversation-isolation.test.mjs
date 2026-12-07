@@ -11,27 +11,42 @@ import assert from 'node:assert/strict';
 import { resolveConversation, normalizePath } from '../src/core/session.mjs';
 
 /**
- * A backend that remembers its conversations.
+ * A backend that remembers its conversations, with the list and the truth kept
+ * separate on purpose.
  *
- * `existing` seeds what the agent "already knows", i.e. what a real agent's
- * listConversations returns. The resolver is allowed to use that list to
- * validate a mapping it already has — but never to pick one, which is what the
- * original code did and what merged every window into one thread.
+ * The live failure was a gap between them: `GetAllCascadeTrajectories` indexed 45
+ * threads while the server still served at least 11 more that were not in it. So
+ * `listed` controls what `listConversations` reports, and `readable` controls what
+ * `read()` can actually open. A resolver that trusts the list alone cannot pass
+ * the tests below.
+ *
+ * `existing` is the ordinary case: listed and readable.
  */
-function fakeBackend({ existing = [] } = {}) {
+function fakeBackend({ existing = [], listed = null, readable = null } = {}) {
   let counter = 0;
   const created = [];
-  const conversations = existing.map(id => ({ id, workspaces: [] }));
+  const live = new Set([...existing, ...(readable || [])]);
+  // Explicit `listed` replaces the index entirely; otherwise the index is truthful.
+  const indexed = new Set(listed || [...existing]);
 
   return {
     id: 'fake',
     created,
-    conversations,
-    async listConversations() { return conversations.map(c => ({ ...c })); },
+    async listConversations() { return [...indexed].map(id => ({ id, workspaces: [] })); },
+    // The authority on whether a conversation still exists.
+    async read({ conversationId } = {}) {
+      if (!live.has(conversationId)) {
+        const err = new Error(`GetCascadeTrajectorySteps failed: not_found: trajectory not found: ${conversationId}`);
+        err.code = 'bridge_error';
+        throw err;
+      }
+      return { turns: [], errors: [], tools: [] };
+    },
     async start({ workspace } = {}) {
       counter += 1;
       const id = `new-${counter}`;
-      conversations.push({ id, workspaces: workspace ? [workspace] : [] });
+      live.add(id);
+      indexed.add(id);
       created.push({ id, workspace });
       return { backend: 'fake', id, workspaces: workspace ? [workspace] : [] };
     },
@@ -128,6 +143,55 @@ test('a stale mapping is discarded rather than used', async () => {
 
   assert.notEqual(result.id, 'gone');
   assert.equal(backend.created.length, 1);
+});
+
+test('a conversation missing from the list is not assumed dead', async () => {
+  // The live failure. `GetAllCascadeTrajectories` does not index every thread the
+  // server can actually serve: 11 of 15 mapped conversations were absent from the
+  // 45-entry list while `GetCascadeTrajectory` answered 200 for each of them.
+  //
+  // The old `alive()` treated "absent from the list" as "gone", so every turn
+  // decided its own mapping was stale, started a new conversation and overwrote
+  // the mapping — a fresh thread per review, each re-reading the project. That is
+  // a false negative, and the cost of getting it wrong is unbounded.
+  const backend = fakeBackend({
+    listed: ['indexed-other'],
+    readable: ['unlisted-but-alive'],
+  });
+  const state = { sessionConversations: { fake: { 'sess-A': 'unlisted-but-alive' } } };
+
+  const result = await resolve(backend, { sessionKey: 'sess-A', workspace: 'I:\\p', state });
+
+  assert.equal(result.id, 'unlisted-but-alive',
+    'a mapping absent from the list must still be reused');
+  assert.equal(backend.created.length, 0, 'no new conversation');
+});
+
+test('a mapping the backend rejects outright is replaced', async () => {
+  // The other half: a genuinely dead id must still be replaced. `listConversations`
+  // cannot answer this, so the resolver probes the conversation itself.
+  const backend = fakeBackend({ listed: ['indexed-other'], readable: [] });
+  const state = { sessionConversations: { fake: { 'sess-A': 'gone' } } };
+
+  const result = await resolve(backend, { sessionKey: 'sess-A', workspace: 'I:\\p', state });
+
+  assert.notEqual(result.id, 'gone');
+  assert.equal(backend.created.length, 1);
+  assert.equal(result.replaced, 'gone', 'the caller is told which pin to repair');
+});
+
+test('a transient read failure does not cost the user their thread', async () => {
+  // Only a definite "not found" may discard a mapping. If the agent restarts or a
+  // read times out, starting over would throw away a working thread and re-scan
+  // the whole project — the expensive outcome, triggered by a blip.
+  const backend = fakeBackend({ listed: ['other'], readable: ['unlisted'] });
+  backend.read = async () => { throw new Error('fetch failed: ECONNRESET'); };
+
+  const state = { sessionConversations: { fake: { 'sess-A': 'unlisted' } } };
+  const result = await resolve(backend, { sessionKey: 'sess-A', workspace: 'I:\\p', state });
+
+  assert.equal(result.id, 'unlisted', 'keep the mapping when the probe is inconclusive');
+  assert.equal(backend.created.length, 0);
 });
 
 test('an explicit conversationId always wins', async () => {

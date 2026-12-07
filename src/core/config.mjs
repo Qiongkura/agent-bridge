@@ -309,26 +309,26 @@ export function normalize(raw) {
     // chain (A consults B consults C) and accept the longer possible loop.
     maxHops: Number.isFinite(Number(raw.maxHops)) ? Number(raw.maxHops) : 1,
     // When to start a fresh conversation for a session that would otherwise keep
-    // appending to one thread forever.
+    // appending to one thread forever. **Off by default**, both limits 0.
     //
-    // Every turn of a conversation is replayed to the model, so cost grows with
-    // the *total* history, not with the prompt just sent. A long ZCode session
-    // reached 68 turns / 225k characters — each new review re-read all of it.
-    // Rotating caps that cost.
+    // The premise is real: every turn of a conversation replays its whole history
+    // to the model, so cost grows with the total length of the thread. One thread
+    // reached 68 turns / 225k characters.
     //
-    // The price is context: the new thread has never seen the earlier turns. That
-    // is tolerable here because the prompt each turn already carries the last
-    // message and the tool trail of the turn being reviewed, not a running
-    // summary — the bridge never relied on the history to remember the work. What
-    // is lost is the reviewer's own earlier opinions, so a thread that needs to
-    // argue across many turns should be pinned rather than rotated (rotation only
-    // ever applies to automatically chosen conversations).
+    // But rotation is the wrong default for this bridge, and its cost is the exact
+    // thing the user was trying to avoid. A new thread has never seen the project,
+    // so the peer re-reads it before answering; a thread that rotates every 20
+    // turns eventually spends more on re-scans than it saves on replay. Worse, a
+    // rotation that fires because of a *bug* looks identical to one that fires by
+    // design — and one did: conversations were being recreated every turn because
+    // they were missing from the agent's list (see `alive` in session.mjs). Having
+    // rotation on by default would have hidden that behind "it rotates, that's
+    // normal".
     //
-    // Two limits because one is not enough: many small turns and a few enormous
-    // ones are both expensive, and turns alone cannot see a 50k-character turn.
-    // 0 disables the corresponding limit.
-    maxConversationTurns: nonNegative(raw.maxConversationTurns, 20),
-    maxConversationChars: nonNegative(raw.maxConversationChars, 80000),
+    // So it is opt-in. Turn it on when a thread is genuinely too long to be worth
+    // continuing, and pin the threads that must keep their context.
+    maxConversationTurns: nonNegative(raw.maxConversationTurns, 0),
+    maxConversationChars: nonNegative(raw.maxConversationChars, 0),
     auto: {
       onStop: auto.onStop === true,
       onError: auto.onError === true,

@@ -143,6 +143,29 @@ test('the pending ticket is cleared against the new conversation', async () => {
   assert.equal(latest.lastExchange.conversationId, result.conversationId);
 });
 
+test('a ticket left on the retired conversation is dropped', async () => {
+  // A ticket keyed on the retired id can never be redeemed: `bridge_fetch` finds
+  // tickets by conversation id and nothing will ever read that thread again. Left
+  // in place it accumulates one per rotation, forever.
+  const backend = fakeBackend({ seeded: { 'old-conv': 10 } });
+  let latest = {
+    sessionConversations: { fake: { 'sess-1': 'old-conv' } },
+    pending: [{ conversationId: 'old-conv', backend: 'fake', fromIndex: 3 }],
+  };
+
+  await run(backend, config({ maxConversationTurns: 5 }), {
+    sessionKey: 'sess-1',
+    state: latest,
+    onStateChange: (next) => { latest = next; },
+  });
+
+  assert.deepEqual(
+    latest.pending.filter(p => p.conversationId === 'old-conv'),
+    [],
+    'the retired thread must not leave a ticket behind',
+  );
+});
+
 test('a small conversation is reused, not rotated', async () => {
   const backend = fakeBackend({ seeded: { 'small': 2 } });
   const state = { sessionConversations: { fake: { 'sess-1': 'small' } } };

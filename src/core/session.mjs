@@ -330,6 +330,19 @@ export async function converse({
   const before = await backend.read({ conversationId: resolved.id });
   let beforeIndex = (before.turns || []).length;
 
+  // Later writes merge against what is on disk rather than the snapshot handed in
+  // by the caller. After a rotation that snapshot still maps this session to the
+  // *previous* conversation, so writing it back would undo the rotation — and the
+  // caller's snapshot is stale by the length of the exchange in every case.
+  //
+  // Declared before the rotation block because rotation also updates state (it
+  // retires a ticket); a `const` used above its declaration would throw.
+  const commit = (patch) => {
+    if (!emitState) return;
+    const base = { ...latestState, ...patch };
+    emitState(base);
+  };
+
   // ------------------------------------------------------- rotate if too big
   // Only for conversations this session adopted automatically. A conversation the
   // caller named, or one pinned in config, is a deliberate choice — switching it
@@ -356,6 +369,17 @@ export async function converse({
       // Record the mapping before anything else can write state, so a crash later
       // in this exchange still leaves the session pointing at a usable thread.
       remember(emitState, latestState, backend.id, sessionKey, workspace ? normalizePath(workspace) : null, created.id);
+
+      // Drop any ticket left on the retired thread. It can never be redeemed —
+      // `bridge_fetch` finds a ticket by conversation id, and nothing will ever
+      // read that conversation again — so leaving it is a permanent leak, growing
+      // by one with every rotation. The prompt about to be sent gets a fresh
+      // ticket on the new id a few lines below.
+      const carriedTickets = (latestState.pending || []).filter(p => p.conversationId !== previousId);
+      if (carriedTickets.length !== (latestState.pending || []).length) {
+        commit({ pending: carriedTickets });
+      }
+
       try {
         await onRotate?.({
           backend: backend.id,
@@ -386,16 +410,6 @@ export async function converse({
       leaseMs,
     })
     : () => {};
-
-  // Later writes merge against what is on disk rather than the snapshot handed in
-  // by the caller. After a rotation that snapshot still maps this session to the
-  // *previous* conversation, so writing it back would undo the rotation — and the
-  // caller's snapshot is stale by the length of the exchange in every case.
-  const commit = (patch) => {
-    if (!emitState) return;
-    const base = { ...latestState, ...patch };
-    emitState(base);
-  };
 
   try {
     await backend.send({

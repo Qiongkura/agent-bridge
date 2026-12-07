@@ -91,6 +91,17 @@ function connect() {
         bindings: raw.conversationModels?.antigravity ?? {},
       };
     },
+    // Pick models from what the agent actually offers instead of hardcoding
+    // names. A hardcoded "gemini 3.8 flash" turned five tests red the week that
+    // model was retired, for a reason unrelated to anything under test.
+    async twoModels() {
+      const { models } = await this.tool('bridge_models', {});
+      // Filter first: the agent can report entries with an empty id, and two
+      // entries sharing one id would make "did the binding change" unanswerable.
+      const ids = [...new Set((models || []).map(m => m.id).filter(Boolean))];
+      assert.ok(ids.length >= 2, `need two distinct models, got ${JSON.stringify(ids)}`);
+      return { first: ids[0], second: ids[1] };
+    },
     close() { child.kill(); },
   };
 }
@@ -99,7 +110,8 @@ test('create:true with a model binds the new conversation, not the default', asy
   const mcp = connect();
   try {
     await mcp.init();
-    const created = await mcp.tool('bridge_select', { create: true, model: 'gemini 4 neon medium' });
+    const { first } = await mcp.twoModels();
+    const created = await mcp.tool('bridge_select', { create: true, model: first });
     assert.ok(created.conversationId);
 
     const after = mcp.config();
@@ -108,7 +120,7 @@ test('create:true with a model binds the new conversation, not the default', asy
       null,
       'the global default must be untouched — other windows read it',
     );
-    assert.equal(after.bindings[created.conversationId], 'MODEL_PLACEHOLDER_M533');
+    assert.equal(after.bindings[created.conversationId], first);
   } finally {
     mcp.close();
   }
@@ -118,19 +130,20 @@ test('binding a model to a conversation leaves the default alone', async () => {
   const mcp = connect();
   try {
     await mcp.init();
-    await mcp.tool('bridge_select', { model: 'gemini 4 neon high' });
-    const before = mcp.config();
-    assert.equal(before.globalModel, 'MODEL_PLACEHOLDER_M532');
+    const { first, second } = await mcp.twoModels();
+
+    await mcp.tool('bridge_select', { model: first });
+    assert.equal(mcp.config().globalModel, first);
 
     const result = await mcp.tool('bridge_select', {
       conversationId: 'conv-A',
-      model: 'gemini 3.8 flash low',
+      model: second,
     });
-    assert.equal(result.effectiveModel, 'MODEL_PLACEHOLDER_M320');
+    assert.equal(result.effectiveModel, second);
 
     const after = mcp.config();
-    assert.equal(after.bindings['conv-A'], 'MODEL_PLACEHOLDER_M320');
-    assert.equal(after.globalModel, 'MODEL_PLACEHOLDER_M532', 'the default did not move');
+    assert.equal(after.bindings['conv-A'], second);
+    assert.equal(after.globalModel, first, 'the default did not move');
   } finally {
     mcp.close();
   }
@@ -140,16 +153,18 @@ test('an empty model removes the binding and falls back to the default', async (
   const mcp = connect();
   try {
     await mcp.init();
-    await mcp.tool('bridge_select', { model: 'gemini 4 neon high' });
-    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: 'gemini 3.8 flash low' });
-    assert.equal(mcp.config().bindings['conv-A'], 'MODEL_PLACEHOLDER_M320');
+    const { first, second } = await mcp.twoModels();
+
+    await mcp.tool('bridge_select', { model: first });
+    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: second });
+    assert.equal(mcp.config().bindings['conv-A'], second);
 
     const cleared = await mcp.tool('bridge_select', { conversationId: 'conv-A', model: '' });
-    assert.equal(cleared.effectiveModel, 'MODEL_PLACEHOLDER_M532', 'back to the default');
+    assert.equal(cleared.effectiveModel, first, 'back to the default');
 
     const after = mcp.config();
     assert.deepEqual(after.bindings, {}, 'the binding is gone, and no empty map is left behind');
-    assert.equal(after.globalModel, 'MODEL_PLACEHOLDER_M532', 'unbinding does not change the default');
+    assert.equal(after.globalModel, first, 'unbinding does not change the default');
   } finally {
     mcp.close();
   }
@@ -159,12 +174,14 @@ test('a second conversation binding does not disturb the first', async () => {
   const mcp = connect();
   try {
     await mcp.init();
-    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: 'gemini 3.8 flash low' });
-    await mcp.tool('bridge_select', { conversationId: 'conv-B', model: 'gemini 4 neon medium' });
+    const { first, second } = await mcp.twoModels();
+
+    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: second });
+    await mcp.tool('bridge_select', { conversationId: 'conv-B', model: first });
 
     const { bindings } = mcp.config();
-    assert.equal(bindings['conv-A'], 'MODEL_PLACEHOLDER_M320');
-    assert.equal(bindings['conv-B'], 'MODEL_PLACEHOLDER_M533');
+    assert.equal(bindings['conv-A'], second);
+    assert.equal(bindings['conv-B'], first);
   } finally {
     mcp.close();
   }
@@ -210,12 +227,13 @@ test('bridge_status shows a binding that exists', async () => {
   const mcp = connect();
   try {
     await mcp.init();
-    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: 'gemini 3.8 flash low' });
+    const { second } = await mcp.twoModels();
+    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: second });
 
     const status = await mcp.tool('bridge_status', {});
     assert.equal(
       status.conversationModels.antigravity['conv-A'],
-      'MODEL_PLACEHOLDER_M320',
+      second,
       'a binding is visible from status, so "why is this thread different" is answerable',
     );
   } finally {
@@ -247,10 +265,10 @@ test('bridge_auto does not disturb an existing model binding', async () => {
   const mcp = connect();
   try {
     await mcp.init();
-    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: 'gemini 3.8 flash low' });
+    const { second } = await mcp.twoModels();
+    await mcp.tool('bridge_select', { conversationId: 'conv-A', model: second });
     await mcp.tool('bridge_auto', { onStop: false });
-
-    assert.equal(mcp.config().bindings['conv-A'], 'MODEL_PLACEHOLDER_M320');
+    assert.equal(mcp.config().bindings['conv-A'], second);
   } finally {
     mcp.close();
   }

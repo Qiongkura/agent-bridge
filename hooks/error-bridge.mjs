@@ -8,7 +8,7 @@
 import { buildErrorPrompt } from '../src/core/brief.mjs';
 import { converse } from '../src/core/session.mjs';
 import {
-  CALLER, CONTEXT, configuration, state, commitState, autoBackend, backendLabel, log, quiet, readInput, repairPin, releaseBackends,
+  CALLER, CONTEXT, configuration, state, commitState, autoBackend, backendLabel, log, quiet, readInput, repairPin, rotateModelBinding, releaseBackends,
 } from './_shared.mjs';
 
 async function main() {
@@ -68,6 +68,7 @@ async function main() {
       caller: CALLER,
       onStateChange: (next) => commitState(next),
       onRepair: repairPin,
+      onRotate: rotateModelBinding,
     });
   } catch (err) {
     log(`converse failed: ${err.message}`);

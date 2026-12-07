@@ -308,6 +308,27 @@ export function normalize(raw) {
     // is what keeps a pair of agents from ringing. Raise it only for a deliberate
     // chain (A consults B consults C) and accept the longer possible loop.
     maxHops: Number.isFinite(Number(raw.maxHops)) ? Number(raw.maxHops) : 1,
+    // When to start a fresh conversation for a session that would otherwise keep
+    // appending to one thread forever.
+    //
+    // Every turn of a conversation is replayed to the model, so cost grows with
+    // the *total* history, not with the prompt just sent. A long ZCode session
+    // reached 68 turns / 225k characters — each new review re-read all of it.
+    // Rotating caps that cost.
+    //
+    // The price is context: the new thread has never seen the earlier turns. That
+    // is tolerable here because the prompt each turn already carries the last
+    // message and the tool trail of the turn being reviewed, not a running
+    // summary — the bridge never relied on the history to remember the work. What
+    // is lost is the reviewer's own earlier opinions, so a thread that needs to
+    // argue across many turns should be pinned rather than rotated (rotation only
+    // ever applies to automatically chosen conversations).
+    //
+    // Two limits because one is not enough: many small turns and a few enormous
+    // ones are both expensive, and turns alone cannot see a 50k-character turn.
+    // 0 disables the corresponding limit.
+    maxConversationTurns: nonNegative(raw.maxConversationTurns, 20),
+    maxConversationChars: nonNegative(raw.maxConversationChars, 80000),
     auto: {
       onStop: auto.onStop === true,
       onError: auto.onError === true,
@@ -491,6 +512,15 @@ export function saveStateMerged(patch, opts) {
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+// A missing or malformed limit falls back to the default; an explicit 0 is
+// honoured because it means "no limit", which is different from "unset".
+function nonNegative(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return n;
 }
 
 /**

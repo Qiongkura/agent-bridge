@@ -241,6 +241,8 @@ ZCode 里的斜杠命令：
   },
   "workspace": "I:\\projects\\my-app",
   "maxHops": 1,                        // 最多允许转发几跳（1 = 发起方问一次，对方不得再转）
+  "maxConversationTurns": 20,          // 一个对话累计 20 轮后自动换新对话；0 = 关闭
+  "maxConversationChars": 80000,       // 或累计 8 万字符后换新；0 = 关闭
   "auto": {
     "onStop": false,                   // 每轮结束自动送审
     "onError": false,                  // 工具失败自动求援
@@ -452,6 +454,34 @@ bridge_select({create:true, workspace})  # 新建并绑定工作区
 绑定的对话如果被代理自己回收了（会话过期、被清理），桥接会**新建一个**并只在 `state.json`
 里更新该会话的映射，不会一直报 `trajectory not found`，也不会把别的对话猜给你。
 
+### 长对话会自动换新的
+
+对话是**累积**的：每发一轮，对方都要把之前的全部历史重新读一遍。所以费用跟
+"这个对话有多长"成正比，而不是跟"这一句有多短"成正比。实测有一条对话到过
+68 轮 / 22 万字符，之后每一轮的送审都在为前面所有轮次付钱。
+
+因此自动选中的对话超过任一上限就换一条新的，并把当前轮的提示词发到新对话：
+
+| 配置 | 默认 | 含义 |
+|---|---|---|
+| `maxConversationTurns` | 20 | 累计轮数达到就换；`0` 关闭 |
+| `maxConversationChars` | 80000 | 累计字符数达到就换；`0` 关闭 |
+
+两个上限都要，因为只数轮数看不到"三轮、每轮五万字"这种情况。换新后：
+
+- 会话映射（`state.json`）改指向新对话，**旧的不会再收到消息**
+- 已经绑在这个对话上的模型 `bridge_select({conversationId, model})` 会**自动带过去**
+- 日志记 `conversation rotated: xxxxxxxx -> yyyyyyyy`，并给出触发原因（`turns 20>=20` 或 `chars …`）
+- 返回值带 `conversationRotated: true` / `previousConversationId`
+
+**手动指定的对话和 `config` 里 pin 的对话永远不会被换掉** —— 那是你明确的选择，
+中途换掉等于答非所问。
+
+代价是新对话没有之前的上下文。这里可以接受，因为每一轮送出去的本来就是"这一轮的
+结论 + 工具轨迹"，桥接从不依赖历史记住工作内容；真正丢掉的是对方自己之前说过的话。
+需要跨多轮反复推敲的对话，就别让它自动滚动 —— 手动 pin 住它。
+
+
 ## 自动协作的开销控制
 
 自动协作默认**关闭**，因为它会为每个回合增加一次真实调用。
@@ -547,7 +577,7 @@ export class MyAgentBackend extends Backend {
 ## 自测
 
 ```bash
-npm test                                        # 41 个单元/协议测试，无需任何代理在线
+npm test                                        # 122 个单元/协议测试，无需任何代理在线
 ```
 
 ```bash

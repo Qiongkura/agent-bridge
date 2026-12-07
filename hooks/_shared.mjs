@@ -113,6 +113,31 @@ export function state() {
   return loadState({ dataDir: DATA_DIR });
 }
 
+// Carry a per-conversation model binding across a rotation.
+//
+// The binding is keyed by conversation id, and rotation retires that id — without
+// copying it the thread reverts to the default model on the next turn, which is
+// easy to miss because the first rotated turn looks right.
+export async function rotateModelBinding({ backend, from, to }) {
+  if (!from || !to) return;
+  let carried = null;
+  await updateConfig((fresh) => {
+    const bound = fresh.conversationModels?.[backend]?.[from];
+    if (!bound) return {};
+    carried = bound;
+    return {
+      conversationModels: {
+        ...(fresh.conversationModels || {}),
+        [backend]: { ...((fresh.conversationModels || {})[backend] || {}), [to]: bound },
+      },
+    };
+  }, { dataDir: DATA_DIR });
+  // Only claim the handover when there was a binding to carry.
+  if (carried) {
+    log(`model ${carried} carried from ${String(from).slice(0, 8)} -> ${String(to).slice(0, 8)}`);
+  }
+}
+
 // Merge into what is on disk instead of overwriting with a snapshot taken
 // seconds ago: a hook waits for a whole review, and a blind write afterwards
 // would undo anything another window wrote meanwhile.

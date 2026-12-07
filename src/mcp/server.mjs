@@ -131,6 +131,12 @@ tool(
       // Which model each thread is bound to. Without this, "why is this
       // conversation using a different model" cannot be answered from status.
       conversationModels: config.conversationModels || {},
+      // Where a session's conversation rotates to a fresh one. Both are reported
+      // so 0 (disabled) is visible rather than looking like a missing value.
+      rotation: {
+        maxTurns: config.maxConversationTurns,
+        maxChars: config.maxConversationChars,
+      },
       // A held lease means a collaboration is in flight; seeing one stuck here
       // is the fastest way to diagnose "why does every call say busy".
       leases: activeLeases({ dataDir: DATA_DIR }),
@@ -421,6 +427,7 @@ tool(
       caller: CALLER,
       onStateChange: (next) => setState(next),
       onRepair: repairPin,
+      onRotate: rotateModelBinding,
     });
     return describeForCaller(result, config, { backend: backendLabel(backend) });
   },
@@ -473,6 +480,7 @@ tool(
       caller: CALLER,
       onStateChange: (next) => setState(next),
       onRepair: repairPin,
+      onRotate: rotateModelBinding,
     });
     return describeForCaller(result, config, { backend: backendLabel(backend) });
   },
@@ -541,6 +549,7 @@ tool(
       caller: CALLER,
       onStateChange: (next) => setState(next),
       onRepair: repairPin,
+      onRotate: rotateModelBinding,
     });
     return describeForCaller(result, config, { sinceTurns });
   },
@@ -566,10 +575,20 @@ tool(
       target: str('自动协作使用的代理 id；省略则用默认目标'),
       model: str('自动协作使用的模型'),
       role: str('自动协作使用的对话用途标签'),
+      maxConversationTurns: num(
+        '一个对话累计多少轮后自动换新对话，默认 20；设 0 关闭这一项。'
+        + '对话每轮都会重发全部历史，所以越长越贵',
+      ),
+      maxConversationChars: num(
+        '一个对话累计多少字符后自动换新对话，默认 80000；设 0 关闭这一项',
+      ),
     },
     additionalProperties: false,
   },
-  async ({ onStop, onError, reviewOnStop, continueAfterReview, minEdits, target, model, role } = {}) => {
+  async ({
+    onStop, onError, reviewOnStop, continueAfterReview, minEdits, target, model, role,
+    maxConversationTurns, maxConversationChars,
+  } = {}) => {
     const config = getConfig();
 
     // An automatic model is validated against the agent that automation actually
@@ -596,6 +615,14 @@ tool(
 
       const patch = { auto };
       if (target !== undefined) patch.autoBackend = target || null;
+      // 0 is a valid value meaning "no limit", so a truthiness check here would
+      // make the documented way to disable rotation impossible.
+      if (maxConversationTurns !== undefined) {
+        patch.maxConversationTurns = Math.max(0, Number(maxConversationTurns) || 0);
+      }
+      if (maxConversationChars !== undefined) {
+        patch.maxConversationChars = Math.max(0, Number(maxConversationChars) || 0);
+      }
 
       if (resolvedAutoModel) {
         const backendId = target || fresh.autoBackend || fresh.defaultBackend;
@@ -613,6 +640,8 @@ tool(
       reviewOnStop: next.auto.reviewOnStop,
       continueAfterReview: next.auto.continueAfterReview,
       minEdits: next.auto.minEdits,
+      maxConversationTurns: next.maxConversationTurns,
+      maxConversationChars: next.maxConversationChars,
       backend: autoBackendId,
       model: next.selections?.[autoBackendId]?.autoModel || next.selections?.[autoBackendId]?.model || null,
       role: next.auto.role,
@@ -649,6 +678,7 @@ tool(
       state: getState(),
       onStateChange: (next) => setState(next),
       onRepair: repairPin,
+      onRotate: rotateModelBinding,
     });
     return describeForCaller(result, config, { sinceTurns: 2 });
   },
@@ -673,6 +703,27 @@ async function repairPin({ backend, role, stale, conversationId }) {
       patch.selections = { ...fresh.selections, [backend]: selection };
     }
     return patch;
+  });
+}
+
+// Carry a per-conversation model binding across a rotation.
+//
+// The binding is keyed by conversation id. Rotation retires that id, so without
+// this the thread would quietly revert to the default model on the very next
+// turn — the worst kind of regression, because the first rotated turn looks fine.
+// The old entry is left in place: the old thread is still readable and may be
+// resumed by name.
+async function rotateModelBinding({ backend, from, to }) {
+  if (!from || !to) return;
+  await setConfig((fresh) => {
+    const bound = fresh.conversationModels?.[backend]?.[from];
+    if (!bound) return {};
+    return {
+      conversationModels: {
+        ...(fresh.conversationModels || {}),
+        [backend]: { ...((fresh.conversationModels || {})[backend] || {}), [to]: bound },
+      },
+    };
   });
 }
 

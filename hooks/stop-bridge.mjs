@@ -18,7 +18,7 @@ import { buildAutoPrompt } from '../src/core/brief.mjs';
 import { converse } from '../src/core/session.mjs';
 import {
   CALLER, CONTEXT, configuration, state, commitState, autoBackend, backendLabel, log, quiet,
-  readInput, readToolTrail, hash, repairPin, releaseBackends,
+  readInput, readToolTrail, hash, repairPin, rotateModelBinding, releaseBackends,
 } from './_shared.mjs';
 
 async function main() {
@@ -129,6 +129,7 @@ async function main() {
       caller: CALLER,
       onStateChange: (next) => commitState(next),
       onRepair: repairPin,
+      onRotate: rotateModelBinding,
     });
   } catch (err) {
     log(`converse failed: ${err.message}`);
@@ -153,6 +154,12 @@ async function main() {
   }
 
   log(`forwarded ok (${text.length} chars)`);
+  // Say when the thread was replaced, so a "why did the conversation change"
+  // question has an answer in the log rather than only in state.json.
+  if (result.conversationRotated) {
+    log(`conversation rotated: ${String(result.previousConversationId).slice(0, 8)}`
+      + ` -> ${String(result.conversationId).slice(0, 8)}`);
+  }
 
   commitState({
     ...state(),

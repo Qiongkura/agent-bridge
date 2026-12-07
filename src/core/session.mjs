@@ -158,6 +158,40 @@ export function normalizePath(p) {
 }
 
 /**
+ * Whether a conversation has grown past the point where continuing it costs more
+ * than starting over.
+ *
+ * Both limits matter and neither is sufficient. A conversation replays its whole
+ * history to the model on every turn, so the expense is the accumulated
+ * transcript, not the prompt in flight. Turn count catches the common case of
+ * many small exchanges; character count catches a handful of enormous ones, which
+ * a turn limit cannot see at all.
+ *
+ * Returns the reason so the caller can log *why* it rotated — "it just switches
+ * sometimes" is impossible to debug.
+ */
+export function shouldRotateConversation(turns, { maxTurns = 0, maxChars = 0 } = {}) {
+  const list = Array.isArray(turns) ? turns : [];
+  const limitTurns = Number(maxTurns) || 0;
+  const limitChars = Number(maxChars) || 0;
+
+  if (limitTurns > 0 && list.length >= limitTurns) {
+    return { rotate: true, reason: `turns ${list.length}>=${limitTurns}`, turns: list.length, chars: null };
+  }
+  if (limitChars > 0) {
+    // Defensive about shape: an ACP or CLI backend may return entries with no
+    // text at all, and a single undefined must not throw inside the send path.
+    let chars = 0;
+    for (const turn of list) chars += String(turn?.text || '').length;
+    if (chars >= limitChars) {
+      return { rotate: true, reason: `chars ${chars}>=${limitChars}`, turns: list.length, chars };
+    }
+    return { rotate: false, turns: list.length, chars };
+  }
+  return { rotate: false, turns: list.length, chars: null };
+}
+
+/**
  * Send a prompt and wait for the answer.
  *
  * Returns `awaitingReply: true` plus a ticket when the answer did not arrive
@@ -191,6 +225,9 @@ export async function converse({
   state = {},
   onStateChange,
   onRepair,
+  // Called when a grown conversation is replaced by a fresh one. The handler is
+  // where a per-conversation model binding gets carried over to the new id.
+  onRotate,
   // Who is asking. Set from --caller / BRIDGE_CALLER so that a ZCode-hosted
   // bridge and a Codex-invoked bridge are distinguishable, and so routing can
   // refuse to send a prompt back to the agent that wrote it.
@@ -201,6 +238,19 @@ export async function converse({
 }) {
   const backends = loadBackends(config, context);
   const backend = await resolveTarget(backends, target || config.defaultBackend, { caller });
+
+  // The most recent state this exchange knows about.
+  //
+  // `state` is a snapshot the caller read before the call, and it goes stale
+  // inside this function: `resolveConversation` may record a new mapping, and a
+  // rotation records another. Spreading that original snapshot into a later write
+  // restores the *previous* conversation id — undoing the very mapping just
+  // written. Everything below reads and updates this value, so the ordering of
+  // writes inside one exchange cannot matter.
+  let latestState = state;
+  const emitState = onStateChange
+    ? (next) => { latestState = next; onStateChange(next); }
+    : undefined;
 
   if (guard) {
     const hop = checkHop({ maxHops: config?.maxHops });
@@ -232,8 +282,9 @@ export async function converse({
     workspace,
     model: modelRef,
     sessionKey,
-    state,
-    onStateChange,
+    // `latestState` so a new mapping it records is visible to the writes below.
+    state: latestState,
+    onStateChange: emitState,
   });
 
   // The collision check has to come after resolution: only now is it known which
@@ -277,24 +328,78 @@ export async function converse({
 
   // Count what already exists so wait() can tell new output from history.
   const before = await backend.read({ conversationId: resolved.id });
-  const beforeIndex = (before.turns || []).length;
+  let beforeIndex = (before.turns || []).length;
+
+  // ------------------------------------------------------- rotate if too big
+  // Only for conversations this session adopted automatically. A conversation the
+  // caller named, or one pinned in config, is a deliberate choice — switching it
+  // would answer a different question than the one being asked, and silently
+  // break a follow-up thread the user is holding together by hand.
+  let rotatedFrom = null;
+  let current = resolved;
+  const autoChosen = !conversationId && (resolved.source === 'session' || resolved.source === 'workspace');
+  if (autoChosen && !resolved.created) {
+    const verdict = shouldRotateConversation(before.turns, {
+      maxTurns: config.maxConversationTurns,
+      maxChars: config.maxConversationChars,
+    });
+    if (verdict.rotate) {
+      // Carry the model forward. The conversation being replaced may have had a
+      // model bound to it, and that binding is keyed by an id which is about to
+      // stop being used — without migrating it, the next turn silently falls back
+      // to the default model.
+      const previousId = resolved.id;
+      const created = await backend.start({ workspace, model: modelRef });
+      rotatedFrom = previousId;
+      current = { id: created.id, created: true, rotatedFrom: previousId };
+
+      // Record the mapping before anything else can write state, so a crash later
+      // in this exchange still leaves the session pointing at a usable thread.
+      remember(emitState, latestState, backend.id, sessionKey, workspace ? normalizePath(workspace) : null, created.id);
+      try {
+        await onRotate?.({
+          backend: backend.id,
+          role,
+          from: previousId,
+          to: created.id,
+          reason: verdict.reason,
+        });
+      } catch {
+        /* best effort: the rotation itself succeeded, only the model handover failed */
+      }
+
+      // A new conversation has no history, so the answer starts at turn zero.
+      beforeIndex = 0;
+    }
+  }
 
   // Hold the lease across the whole exchange, not just the send: the dangerous
   // window is exactly the time the peer is thinking, because that is when its
-  // own turn may end and trigger a call back.
+  // own turn may end and trigger a call back. Keyed on the conversation actually
+  // being written, which is the new one after a rotation.
   const release = guard
     ? takeLease({
       dataDir: context.dataDir || defaultDataDir(),
       caller,
       target: backend.id,
-      conversationId: resolved.id,
+      conversationId: current.id,
       leaseMs,
     })
     : () => {};
 
+  // Later writes merge against what is on disk rather than the snapshot handed in
+  // by the caller. After a rotation that snapshot still maps this session to the
+  // *previous* conversation, so writing it back would undo the rotation — and the
+  // caller's snapshot is stale by the length of the exchange in every case.
+  const commit = (patch) => {
+    if (!emitState) return;
+    const base = { ...latestState, ...patch };
+    emitState(base);
+  };
+
   try {
     await backend.send({
-      conversationId: resolved.id,
+      conversationId: current.id,
       text: prompt,
       model: modelRef,
       workspace: workspace || config.workspace,
@@ -303,36 +408,35 @@ export async function converse({
 
     // Record the ticket before waiting: if the host kills this call mid-wait, the
     // next call still knows a prompt is outstanding and where its answer starts.
-    const tickets = (state.pending || []).filter(p => p.conversationId !== resolved.id);
+    const tickets = (latestState.pending || []).filter(p => p.conversationId !== current.id);
     tickets.push({
       backend: backend.id,
-      conversationId: resolved.id,
+      conversationId: current.id,
       fromIndex: beforeIndex,
       sentAt: new Date().toISOString(),
       promptChars: prompt.length,
       caller,
     });
-    onStateChange?.({ ...state, pending: tickets });
+    commit({ pending: tickets });
 
     // Callers outside the host's tool budget (hooks, scripts) can wait for minutes;
     // only the MCP path is clamped. `clampWaitMs` respects an explicit ceiling for
     // that case, defaulting to the soft MCP budget when none is given.
     const waitMs = clampWaitMs(timeoutMs, ceilingMs);
     const result = await backend.wait({
-      conversationId: resolved.id,
+      conversationId: current.id,
       fromIndex: beforeIndex,
       timeoutMs: waitMs,
     });
 
     const settled = !result.timedOut;
-    onStateChange?.({
-      ...state,
+    commit({
       pending: settled
-        ? (state.pending || []).filter(p => p.conversationId !== resolved.id)
+        ? (latestState.pending || []).filter(p => p.conversationId !== current.id)
         : tickets,
       lastExchange: {
         backend: backend.id,
-        conversationId: resolved.id,
+        conversationId: current.id,
         caller,
         at: new Date().toISOString(),
         promptChars: prompt.length,
@@ -345,8 +449,11 @@ export async function converse({
       ...result,
       backend: backend.id,
       caller,
-      conversationId: resolved.id,
-      conversationCreated: !!resolved.created,
+      conversationId: current.id,
+      conversationCreated: !!current.created,
+      // How the caller knows a fresh thread was started, and which one it replaced.
+      conversationRotated: !!rotatedFrom,
+      previousConversationId: rotatedFrom || undefined,
       model: modelRef || null,
       // Explicit marker so a timeout is never mistaken for an empty answer: the
       // prompt was accepted, only the wait was cut short.
